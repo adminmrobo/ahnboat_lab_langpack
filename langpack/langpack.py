@@ -44,6 +44,7 @@ DIST = os.path.join(PROJ, CFG.get('distDir', 'dist'))
 LANGS = CFG.get('langs', ['en', 'zh', 'ja', 'ru', 'uz', 'vi'])
 HANGUL = re.compile('[가-힣ㄱ-ㅎㅏ-ㅣ]')
 INLINE = set('b i em strong span sup sub a br small code u mark abbr q s del ins kbd var'.split())
+JSON_ATTRS = CFG.get('jsonAttrs', ['data-q', 'data-fx', 'data-rl'])
 ATTRS = CFG.get('attrs', ['alt', 'aria-label', 'placeholder', 'title', 'content', 'data-tip'])
 DATA_IDS = CFG.get('dataBlocks', {'kg': 'kg-raw', 'meta': 'page-meta'})
 SKIP_JSON_IDS = set(CFG.get('skipJsonIds', ['kg-ld', 'refs-csl']))
@@ -170,9 +171,28 @@ class Units:
         return self.by[key]['id']
     def list(self): return [self.by[k] for k in self.order]
 
+def js_key(text, a, b):
+    """obj['키'] · obj["키"] 처럼 속성 조회에 쓰인 문자열, { '키': 값 } 객체 키, .get('키')·.has('키')·in 비교 열쇠는 번역하면 조회가 깨진다."""
+    i = a - 1
+    while i >= 0 and text[i] in ' \t': i -= 1
+    j = b
+    while j < len(text) and text[j] in ' \t': j += 1
+    prev, nxt = text[i] if i >= 0 else '', text[j] if j < len(text) else ''
+    if prev == '[' and nxt == ']':
+        k = i - 1
+        while k >= 0 and text[k] in ' \t': k -= 1
+        if k >= 0 and (text[k].isalnum() or text[k] in '_$)]'): return True
+    if prev in '{,' and nxt == ':': return True
+    if prev == '(' and re.search(r'\.(get|has|hasOwnProperty|indexOf|includes|getItem)\s*$', text[max(0, i - 20):i]): return True
+    return False
+
 def ctx_tag(text, a):
     m = re.search(r'/\*i18n:([\w-]+)\*/\s*$', text[max(0, a - 40):a])   # 패치 3: /*i18n:문맥*/
     return m.group(1) if m else ''
+
+NOJS_PAGES = set(CFG.get('noJsPages', []))
+NOJS_NOW = [False]
+
 
 def extract_page(text, U):
     spans = []
@@ -203,6 +223,21 @@ def extract_page(text, U):
                 nm = re.match(r'</?\s*([a-zA-Z0-9-]+)', t); nm = nm.group(1).lower() if nm else ''
                 inline = nm in INLINE
                 if not inline: flush(); skip[0] = 'data-i18n-skip' in t   # 표시한 요소의 글은 다음 블록 태그까지 건너뜀
+                if 'data-i18n-skip' not in t and not inline:
+                    # (ahnboat_translations 패치) JSON 을 담은 data 속성(퀴즈 data-q 등): 한글 문자열 값만 옮긴다
+                    for am in re.finditer(r"\s(%s)='([^']*)'" % '|'.join(map(re.escape, JSON_ATTRS)), t):
+                        raw = am.group(2)
+                        if not HANGUL.search(raw): continue
+                        try: obj = json.loads(raw.replace('&quot;', '"').replace('&#39;', "'").replace('&lt;', '<').replace('&gt;', '>').replace('&amp;', '&'))
+                        except ValueError: continue
+                        def walk(x):
+                            if isinstance(x, str):
+                                if HANGUL.search(x) and x not in skip_chars: U.add(x, 'json')
+                            elif isinstance(x, list):
+                                for y in x: walk(y)
+                            elif isinstance(x, dict):
+                                for y in x.values(): walk(y)
+                        walk(obj); spans.append([s + am.start(2), s + am.end(2), 'jattr', None, None])
                 if 'data-i18n-skip' not in t:
                     for at in ATTRS:
                         for am in re.finditer(r'\s%s="([^"]*)"' % re.escape(at), t):
@@ -237,11 +272,26 @@ def extract_page(text, U):
                 for x in (v if isinstance(v, list) else [v]):
                     if isinstance(x, str) and HANGUL.search(x): U.add(x, 'kg')
             spans.append([s, e, 'data', sid, None]); continue
+        if (re.search(r'type="application/json"', attrs) and sid not in SKIP_JSON_IDS and 'data-i18n-skip' not in attrs
+                and CFG.get('translateJson', True)):
+            # (ahnboat_translations 패치) 화면 글이 든 JSON 데이터 블록(문제·용어·장면 자료): 한글 문자열 값만 옮긴다. 키는 그대로.
+            try: obj = json.loads(text[s:e])
+            except ValueError: continue
+            def walk(x):
+                if isinstance(x, str):
+                    if HANGUL.search(x) and x not in skip_chars: U.add(x, 'json')
+                elif isinstance(x, list):
+                    for y in x: walk(y)
+                elif isinstance(x, dict):
+                    for y in x.values(): walk(y)
+            walk(obj); spans.append([s, e, 'json', sid, None]); continue
         if sid in SKIP_JSON_IDS or re.search(r'type="[^"]*json', attrs) or 'data-i18n-skip' in attrs: continue
         if is_code(attrs): extract_code(text, s, e, U, spans, skip_chars); continue
+        if NOJS_NOW[0]: continue   # (ahnboat_translations 패치) 번역하면 스크립트가 깨지는 페이지: 스크립트 속 글은 그대로
         src = text[s:e]
         for a, b, q, raw, exprs in js_strings(src, s):
             if not HANGUL.search(raw) or raw in skip_chars or skipped_js(text, a): continue
+            if js_key(text, a, b): continue   # (ahnboat_translations 패치) 조회 열쇠로 쓰는 문자열은 그대로
             spans.append([a, b, 'js', U.add(raw, 'js:' + ctx_tag(text, a) if ctx_tag(text, a) else 'js'), {'q': q, 'exprs': exprs}])
     return spans
 
@@ -265,7 +315,9 @@ README_SRC = [None]   # (README 원문 + 생성한 「언어」 절, spans)
 def extract_all(save=True):
     U = Units(); texts = {}
     for p in pages():
+        NOJS_NOW[0] = rel(p) in NOJS_PAGES or os.path.relpath(p, PROJ).replace(os.sep, '/') in NOJS_PAGES
         t = load(p); texts[rel(p)] = (t, extract_page(t, U))
+    NOJS_NOW[0] = False
     add_hints(U, texts)
     if CFG.get('readme'):
         rt = readme_source(); README_SRC[0] = (rt, extract_md(rt, U)) if rt is not None else None
@@ -297,6 +349,27 @@ def apply(text, spans, U, T, lang, page):
     kgid = {u['t']: u['id'] for u in U.list() if u['ctx'] == 'kg'}
     out = text
     for s, e, kind, uid, extra in sorted(spans, key=lambda x: -x[0]):
+        if kind == 'json':
+            if lang in (None, '__rt'): continue
+            jsid = {u['t']: u['id'] for u in U.list() if u['ctx'] == 'json'}
+            def tw(x):
+                if isinstance(x, str): return T.get(jsid.get(x), x) if HANGUL.search(x) else x
+                if isinstance(x, list): return [tw(y) for y in x]
+                if isinstance(x, dict): return {k: tw(v) for k, v in x.items()}
+                return x
+            obj = tw(json.loads(out[s:e]))
+            out = out[:s] + json.dumps(obj, ensure_ascii=False).replace('</', '<\\/') + out[e:]; continue
+        if kind == 'jattr':
+            if lang in (None, '__rt'): continue
+            jsid = {u['t']: u['id'] for u in U.list() if u['ctx'] == 'json'}
+            def tw(x):
+                if isinstance(x, str): return T.get(jsid.get(x), x) if HANGUL.search(x) else x
+                if isinstance(x, list): return [tw(y) for y in x]
+                if isinstance(x, dict): return {k: tw(v) for k, v in x.items()}
+                return x
+            raw = out[s:e].replace('&quot;', '"').replace('&#39;', "'").replace('&lt;', '<').replace('&gt;', '>').replace('&amp;', '&')
+            enc = json.dumps(tw(json.loads(raw)), ensure_ascii=False).replace('&', '&amp;').replace('"', '&quot;').replace("'", '&#39;')
+            out = out[:s] + enc + out[e:]; continue
         if kind == 'data':
             if lang in (None, '__rt'): continue
             obj = json.loads(out[s:e])
@@ -457,12 +530,17 @@ def seed():
         print('seed', L, '+%d' % n, '(검사 탈락 %d)' % bad, '출처', src, '| 이 프로젝트 단위 채움 %d → %d / %d' % (before, after, len(U)) if U else '')
 
 # ---------- 검사 ----------
-KMUL = re.compile(r'(\d+(?:\.\d+)?)\s*만(?:\s*(\d+)\s*천)?|(\d+)\s*천')
-TMUL = [(r'k\b|K\b|thousand|тыс\.?|тысяч\w*|ming\b|nghìn|ngàn|千', 1000), (r'million\w*|mln\.?|млн\.?|миллион\w*|triệu|百万', 1000000),
+KMUL = re.compile(r'(\d+(?:\.\d+)?)\s*만(?!큼|약|일|에|족|점)(?:\s*(\d+)\s*천)?|(\d+)\s*천(?!천)')
+TMUL = [(r'k\b|thousand|тыс\.?|тысяч\w*|ming\b|nghìn|ngàn|千', 1000), (r'million\w*|mln\.?|млн\.?|миллион\w*|triệu|百万', 1000000),
         (r'billion\w*|mlrd\.?|млрд\.?|миллиард\w*|tỷ', 1000000000), (r'万|萬', 10000), (r'億|亿', 100000000)]
 def nums(s, ko=False):
     s = re.sub(r'<[^>]+>', ' ', s); s = re.sub(r'\{\d+\}', ' ', s)
+    s = re.sub(r'&#x?[0-9a-fA-F]+;|&\w+;', ' ', s)   # (ahnboat_translations 패치) &#x27; 같은 문자 참조의 숫자는 세지 않는다
+    # (ahnboat_translations 패치) 천 단위 구분(, . 공백·좁은 공백)을 먼저 지운다 — 5,700만 · 1.000(vi·ru 표기)이 같은 수로 읽히게
+    s = re.sub(r'(?<=\d)[,.\u00a0\u202f ](?=\d{3}(?!\d))', '', s)
     if ko:
+        s = re.sub(r'(\d+(?:\.\d+)?)\s*억(?:\s*(\d+)\s*만)?', lambda m: str(int(float(m.group(1)) * 100000000 + (int(m.group(2)) * 10000 if m.group(2) else 0))), s)
+        s = re.sub(r'(\d+(?:\.\d+)?)\s*조', lambda m: str(int(float(m.group(1)) * 1000000000000)), s)
         s = KMUL.sub(lambda m: str(int(float(m.group(1)) * 10000 + (int(m.group(2)) * 1000 if m.group(2) else 0))) if m.group(1) else str(int(m.group(3)) * 1000), s)
         s = re.sub(r'(\d+)\s*(?:차(?!원)|등(?!분)|번째)', ' ', s)   # 서수는 빼고 비교 (시리즈 4)
     else:
@@ -484,16 +562,34 @@ def check_one(src, tr, L, ctx=''):
         cs, ct = re.findall(r'`[^`]+`', src), re.findall(r'`[^`]+`', tr)
         if links(src) != links(tr): errs.append('링크')
         if len(cs) != len(ct) or any(c not in ct for c in cs if not HANGUL.search(c)): errs.append('코드 조각')
-    if HANGUL.search(re.sub(r'<[^>]+>', '', tr)): errs.append('한글 남음')   # 태그 속 한글은 조립 때 속성 단위로 번역
+    if HANGUL.search(re.sub(r'<[^>]+>', '', tr).replace('한국어', '')): errs.append('한글 남음')   # (패치) 언어 목록의 '한국어'는 그대로 둠   # 태그 속 한글은 조립 때 속성 단위로 번역
     if sorted(re.findall(r'\{\d+\}', src)) != sorted(re.findall(r'\{\d+\}', tr)): errs.append('자리표시')
-    tags = lambda s: sorted(re.sub(r'\s+', ' ', t) for t in re.findall(r'<[^>]+>', s))
+    # (ahnboat_translations 패치) 태그 비교 때 번역 대상 속성 값(data-tip·title·alt 등)은 빼고 본다 — 조립 때 속성 단위로 따로 옮겨지므로
+    tags = lambda s: sorted(re.sub(r'\s(%s)="[^"]*"' % '|'.join(map(re.escape, ATTRS)), r' \1=""', re.sub(r'\s+', ' ', t)) for t in re.findall(r'<[^>]+>', s))
     if tags(src) != tags(tr): errs.append('태그')
-    if sorted(re.findall(r'&\w+;', src)) != sorted(re.findall(r'&\w+;', tr)): errs.append('엔티티')
+    # (ahnboat_translations 패치) &gt; &quot; &#x27; 등은 글자 그대로 써도 화면이 같다 — &lt; 만은 태그로 읽히니 그대로 있어야
+    ent = lambda x: sorted(e for e in re.findall(r'&#?\w+;', x) if e not in ('&gt;', '&quot;', '&#x27;', '&#39;', '&apos;', '&nbsp;', '&amp;'))
+    if ent(src) != ent(tr): errs.append('엔티티')
     if L not in ('zh', 'ja') and ((src[:1].isspace() != tr[:1].isspace()) or (src[-1:].isspace() != tr[-1:].isspace())): errs.append('앞뒤 공백')
     a, b = nums(src, True), nums(tr)
     if a != b:
         ra = [x for x in a if x not in b]; rb = [x for x in b if x not in a]
         big = lambda xs: [x for x in xs if not (x.isdigit() and int(x) <= 10)]   # 1~10을 낱말로 쓴 경우 허용
+        rb = [x for x in rb if not re.search(r'(?<![\d.])%s\s*(?:차|등|번째)' % re.escape(x), src)]   # (패치) 서수(11차 등)는 원문에서만 빠진다
+        # (ahnboat_translations 패치) 만·억·천 단위 환산: '(만 원)' → '(×10,000 won)', '6만 원' → '6 (×10,000 won)'
+        if re.search(r'[만억천조]', src):
+            P10 = {'1000', '10000', '100000000', '1000000000000'}
+            rb = [x for x in rb if x not in P10]
+            fl = lambda x: float(x) if re.fullmatch(r'\d+(\.\d+)?', x) else None
+            def scaled(x, pool):
+                v = fl(x)
+                return v is not None and any(fl(y) and fl(y) > 0 and round(v / fl(y), 6) in (1e3, 1e4, 1e8, 1e-3, 1e-4, 1e-8) for y in pool)
+            if re.search(r'×|10[,.\s\u202f]?000|万|萬|億|亿|million|thousand|тыс|млн|nghìn|ngàn|triệu|ming|mln', tr, re.I):
+                ra2 = [x for x in ra if not scaled(x, rb)]
+                rb = [x for x in rb if not scaled(x, ra)]
+                ra = ra2
+        # (ahnboat_translations 패치) 달 이름: '12월' → 'December' 처럼 숫자가 낱말이 되는 경우 허용
+        ra = [x for x in ra if not (x in ('11', '12') and re.search(r'(?<!\d)%s\s*월' % x, src))]
         if big(ra) or big(rb): errs.append('숫자 %s→%s' % (ra, rb))
     return errs
 
@@ -510,6 +606,8 @@ def absorb(L, T, want, Uby):
     tm = load_tm(L); bad = {}
     for uid in sorted(want):
         if uid not in T: bad[uid] = ['빠짐']; continue
+        if isinstance(T[uid], str) and L not in ('zh', 'ja') and T[uid].strip():   # (패치) 앞뒤 공백은 원문에 맞춘다
+            src = Uby[uid]['t']; T[uid] = src[:len(src) - len(src.lstrip())] + T[uid].strip() + src[len(src.rstrip()):]
         e = check_one(Uby[uid]['t'], T[uid], L, Uby[uid].get('ctx', ''))
         if e: bad[uid] = e
         else: tm[tmkey(Uby[uid])] = T[uid]
@@ -649,9 +747,19 @@ def post_replace(out, L):
     for a, b in CFG.get('postReplaceRegex', {}).get('all', []) + CFG.get('postReplaceRegex', {}).get(L, []): out = re.sub(a, b, out)
     return out
 
+def strip_previous(out):
+    """(ahnboat_translations 패치) 이미 한 번 언어팩을 거친 원본을 다시 조립할 때, 지난번에 끼워 넣은 것을 먼저 걷어 낸다.
+    지난 언어 전환(cur=ko)이 번역판에 그대로 남으면 번역판이 자기 자신으로 계속 다시 이동한다."""
+    out = re.sub(r'<!-- i18n:switcher -->.*?<!-- /i18n:switcher -->', '', out, flags=re.S)
+    out = re.sub(r'<link rel="alternate" hreflang="[^"]+" href="[^"]+">', '', out)
+    out = re.sub(r'<link rel="stylesheet" href="[^"]+"><style data-i18n-font>.*?</style>', '', out, flags=re.S)
+    out = re.sub(r'<style data-i18n-(?:font|cjk)>.*?</style>|<style id="i18n-wrap">.*?</style>', '', out, flags=re.S)
+    return out
+
 def decorate(out, page, L):
     """언어 속성, hreflang, 글꼴, 줄바꿈, CC deed, 언어 전환을 끼워 넣는다 (원본 HTML은 고치지 않는다)."""
     code = lang_code(L)
+    out = strip_previous(out)
     out = re.sub(r'<html\b([^>]*)\blang="[^"]*"', lambda m: '<html%slang="%s"' % (m.group(1), code), out, count=1) if re.search(r'<html\b[^>]*\blang=', out) else out.replace('<html', '<html lang="%s"' % code, 1)
     head_add = ''
     if CFG.get('hreflang', True):
@@ -745,10 +853,21 @@ def lang_section():
         '- 언어판 파일은 %s 꼴이다.' % pat, '',
         '<!-- i18n:langtable -->', '| 언어 | 파일 이름 | 바로 보기 |', '|---|---|---|'] + rows + ['<!-- /i18n:langtable -->', '', ''])
 
+def unwrap_readme(t):
+    """이미 7개 언어로 조립된 README면 가장 안쪽 한국어 절만 꺼낸다 (다시 올릴 때 겹겹이 커지는 것 방지)."""
+    ko = '<a id="ko"></a>'
+    if ko not in t: return t
+    m = re.search(r'\n---\s*\n+<a id="(?:en|zh|ja|uz|ru|vi)"></a>', t)
+    end = m.start() if m else len(t)
+    s = t.rfind(ko, 0, end)
+    if s < 0: return t
+    body = t[s + len(ko):end].strip('\n')
+    return re.sub(r'\n+---\s*$', '', body).strip('\n') + '\n'
+
 def readme_source():
     p = readme_path()
     if not os.path.exists(p): print('README 없음:', rel(p)); return None
-    t = load(p)
+    t = unwrap_readme(load(p))
     if CFG.get('readmeLangSection', True) and not re.search(r'^##\s*언어\s*$', t, re.M):
         m = re.search(CFG.get('readmeLangSectionBefore', r'^## '), t, re.M)
         t = t[:m.start()] + lang_section() + t[m.start():] if m else t.rstrip('\n') + '\n\n' + lang_section()
