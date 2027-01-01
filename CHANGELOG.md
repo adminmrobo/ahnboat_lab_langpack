@@ -1,5 +1,11 @@
 # 변경 기록
 
+## 2027-01-01 · 언어팩 v1.6 — 저자 이름 고정
+
+- 번역 모델이 '안상선'을 安相善, Ан Сансун, An Sangsun 등으로 옮기거나 다른 이름으로 지어내는 일을 막음. 용어표에는 이미 `Ahn Sangsun`이 있었지만 지켜지지 않는 경우가 많았음.
+- `langpack/author_name.py` 추가: 번역을 받아들일 때 이름을 `Ahn Sangsun`으로 되돌리고, 원문에 이름이 있는데 번역에 없으면 검사에서 `저자 이름`으로 떨어뜨림(줄이 밀린 번역을 잡음). 본문 속 학술 인용 `Ahn (2012)`는 그대로 둠.
+- 이미 만든 외국어판 고치기: `python3 langpack/author_name.py 폴더`
+
 ## 2026-11-11 · 언어팩 v1.5 — 새 식구 시아·모아
 
 - 용어표 `00_series.json`에 캐릭터 팩 1.4의 새 식구를 더함: `인턴 시아`·`시아`(en Intern Sia / Sia · zh 实习生西娅 / 西娅 · ja インターンのシア / シア · uz Stajyor Sia / Sia · ru Стажёрка Сия / Сия · vi Thực tập sinh Sia / Sia), `인턴 모아`·`모아`(en Intern Moa / Moa · zh 实习生茉雅 / 茉雅 · ja インターンのモア / モア · uz Stajyor Moa / Moa · ru Стажёрка Моа / Моа · vi Thực tập sinh Moa / Moa), 미공개 X1~X3용 `미공개`(en Secret · zh 未公开 · ja 未公開 · uz Sir · ru Секрет · vi Bí mật). 표기는 ahnboat_lab_explainer `packs/lang/langpack` 사본과 같음.
